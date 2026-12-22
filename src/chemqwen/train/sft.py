@@ -255,9 +255,16 @@ def run_sft(
 
     swanlab_active = False
     if report_to == "swanlab":
+        import os
+
+        # Disable ANSI OSC-8 hyperlinks that freeze Colab's cell output renderer
+        os.environ.setdefault("NO_COLOR", "1")
+        os.environ.setdefault("TERM", "dumb")
         import swanlab
 
-        swanlab.init(project="chemqwen", experiment_name=run_name)
+        run = swanlab.init(project="chemqwen", experiment_name=run_name)
+        if getattr(run, "public", None) is not None and getattr(run.public, "cloud", None) is not None:
+            print(f"[SwanLab] Experiment URL: {run.public.cloud.experiment_url}", flush=True)
         swanlab_active = True
 
     try:

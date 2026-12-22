@@ -11,4 +11,6 @@ rdkit>=2024.9.1
 scipy>=1.14.0
 pyarrow>=18.0.0
 tqdm>=4.66.0
+swanlab
+flash-linear-attention
 wandb
