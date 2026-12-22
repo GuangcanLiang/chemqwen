@@ -120,7 +120,20 @@ def run_grpo(
         resume_arg = str(ckpt_dirs[-1]) if ckpt_dirs else None
         print(f"[Resume] Auto-detected checkpoint: {resume_arg}")
 
-    trainer.train(resume_from_checkpoint=resume_arg)
+    swanlab_active = False
+    if report_to == "swanlab":
+        import swanlab
+
+        swanlab.init(project="chemqwen", experiment_name=run_name)
+        swanlab_active = True
+
+    try:
+        trainer.train(resume_from_checkpoint=resume_arg)
+    finally:
+        if swanlab_active:
+            import swanlab
+
+            swanlab.finish()
 
     final_dir = Path(output_dir) / "final_lora"
     final_dir.mkdir(parents=True, exist_ok=True)
