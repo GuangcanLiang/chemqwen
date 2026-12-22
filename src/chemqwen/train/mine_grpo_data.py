@@ -25,12 +25,14 @@ def mine_grpo_dataset(
     max_seq_length: int = 2048,
     seed: int = 42,
 ) -> None:
+    # Unsloth must be imported before torch/trl/transformers for full kernel patching
+    from unsloth import FastLanguageModel  # noqa: I001
+
     import pyarrow as pa
     import pyarrow.parquet as pq
     import torch
     from datasets import load_dataset
     from tqdm import tqdm
-    from unsloth import FastLanguageModel
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=model_path,

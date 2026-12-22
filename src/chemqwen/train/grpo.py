@@ -36,10 +36,12 @@ def run_grpo(
     max_prompts: int | None = None,
     seed: int = 42,
 ) -> None:
+    # Unsloth must be imported before torch/trl/transformers for full kernel patching
+    from unsloth import FastLanguageModel  # noqa: I001
+
     import torch
     from datasets import load_dataset
     from trl import GRPOConfig, GRPOTrainer
-    from unsloth import FastLanguageModel
 
     print(f"[GRPO] Loading Stage 1 SFT checkpoint '{sft_model_path}' in BF16...")
     model, tokenizer = FastLanguageModel.from_pretrained(

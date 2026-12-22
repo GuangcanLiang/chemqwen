@@ -211,10 +211,12 @@ def run_eval_on_gpu(
     max_seq_length: int = 2048,
     max_new_tokens: int = 128,
 ) -> dict[str, dict[str, Any]]:
+    # Unsloth must be imported before torch/trl/transformers for full kernel patching
+    from unsloth import FastLanguageModel  # noqa: I001
+
     import torch
     from datasets import load_dataset
     from tqdm import tqdm
-    from unsloth import FastLanguageModel
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=model_path,

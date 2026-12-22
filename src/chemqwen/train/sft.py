@@ -113,11 +113,13 @@ def run_sft(
     push_to_hub_repo: str | None = None,
     seed: int = 42,
 ) -> None:
+    # Unsloth must be imported before torch/trl/transformers for full kernel patching
+    from unsloth import FastLanguageModel  # noqa: I001
+    from unsloth.chat_templates import train_on_responses_only
+
     import torch
     from datasets import load_dataset
     from trl import SFTConfig, SFTTrainer
-    from unsloth import FastLanguageModel
-    from unsloth.chat_templates import train_on_responses_only
 
     print(f"[SFT] Loading {model_name} in BF16 (load_in_4bit=False)...")
     model, tokenizer = FastLanguageModel.from_pretrained(
@@ -151,15 +153,19 @@ def run_sft(
 
     data_path = Path(dataset_repo_or_dir)
     if data_path.exists():
-        data_files = {
-            "train": str(data_path / Path(train_file).name),
-            "validation": str(data_path / Path(val_file).name),
-        }
-        ds = load_dataset("parquet", data_files=data_files)
+        train_ds = load_dataset(
+            "parquet", data_files={"train": str(data_path / Path(train_file).name)}
+        )["train"]
+        val_ds = load_dataset(
+            "parquet", data_files={"validation": str(data_path / Path(val_file).name)}
+        )["validation"]
     else:
-        ds = load_dataset(
-            dataset_repo_or_dir,
-            data_files={"train": train_file, "validation": val_file},
+        # Load train and val separately because val/test retain extra modality columns for ablation
+        train_ds = load_dataset(
+            dataset_repo_or_dir, data_files={"train": train_file}, split="train"
+        )
+        val_ds = load_dataset(
+            dataset_repo_or_dir, data_files={"validation": val_file}, split="validation"
         )
 
     def _format_batch(batch: dict[str, list[Any]]) -> dict[str, list[str]]:
@@ -169,9 +175,22 @@ def run_sft(
         ]
         return {"text": texts}
 
-    ds = ds.map(_format_batch, batched=True, num_proc=4, desc="Applying Qwen3.5 chat template")
+    train_ds = train_ds.map(
+        _format_batch,
+        batched=True,
+        num_proc=4,
+        remove_columns=train_ds.column_names,
+        desc="Applying Qwen3.5 chat template (train)",
+    )
+    val_ds = val_ds.map(
+        _format_batch,
+        batched=True,
+        num_proc=4,
+        remove_columns=val_ds.column_names,
+        desc="Applying Qwen3.5 chat template (val)",
+    )
 
-    print("[Sample 0 formatted text preview]:\n" + ds["train"][0]["text"][:600] + "\n...")
+    print("[Sample 0 formatted text preview]:\n" + train_ds[0]["text"][:600] + "\n...")
 
     sft_args = SFTConfig(
         output_dir=output_dir,
@@ -204,8 +223,8 @@ def run_sft(
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,
-        train_dataset=ds["train"],
-        eval_dataset=ds["validation"],
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
         args=sft_args,
     )
 
