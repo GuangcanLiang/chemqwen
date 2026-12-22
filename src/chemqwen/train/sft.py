@@ -9,6 +9,36 @@ from typing import Any
 from chemqwen.data.prompt_builder import build_messages
 
 
+def _detect_language_linear_targets(model: Any) -> list[str]:
+    """Find linear leaf names belonging exclusively to the language backbone.
+
+    Covers standard attention/MLP projections plus Qwen3.5 Gated DeltaNet linear layers
+    while strictly excluding vision encoder / merger / lm_head modules.
+    """
+    from torch import nn
+
+    vision_keywords = ("visual", "vision", "patch_embed", "merger")
+    lang_leaves: set[str] = set()
+    vision_leaves: set[str] = set()
+
+    for full_name, module in model.named_modules():
+        if not isinstance(module, nn.Linear):
+            continue
+        leaf = full_name.split(".")[-1]
+        if leaf == "lm_head":
+            continue
+        if any(k in full_name.lower() for k in vision_keywords):
+            vision_leaves.add(leaf)
+        else:
+            lang_leaves.add(leaf)
+
+    # Only include leaf names unique to language layers (avoid colliding with vision leaf names)
+    safe_targets = sorted(lang_leaves - vision_leaves)
+    if not safe_targets:
+        safe_targets = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    return safe_targets
+
+
 def _assert_vision_frozen_and_log_params(model: Any) -> None:
     """Verify zero vision encoder parameters are trainable and log LoRA breakdown."""
     total_params = 0
@@ -97,18 +127,26 @@ def run_sft(
         load_in_4bit=False,
     )
 
-    # Exclude visual/merger modules explicitly if present in multimodal Qwen3.5 weights
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=0,
-        bias="none",
-        target_modules="all-linear",
-        exclude_modules=["*visual*", "*vision*", "*merger*"],
-        use_gradient_checkpointing="unsloth",
-        random_state=seed,
-    )
+    import inspect
+
+    target_modules = _detect_language_linear_targets(model)
+    print(f"[LoRA] Auto-detected language-only target_modules: {target_modules}")
+
+    peft_kwargs: dict[str, Any] = {
+        "r": lora_r,
+        "lora_alpha": lora_alpha,
+        "lora_dropout": 0,
+        "bias": "none",
+        "target_modules": target_modules,
+        "use_gradient_checkpointing": "unsloth",
+        "random_state": seed,
+    }
+    sig = inspect.signature(FastLanguageModel.get_peft_model)
+    if "finetune_vision_layers" in sig.parameters:
+        peft_kwargs["finetune_vision_layers"] = False
+        peft_kwargs["finetune_language_layers"] = True
+
+    model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
     _assert_vision_frozen_and_log_params(model)
 
     data_path = Path(dataset_repo_or_dir)
