@@ -104,9 +104,10 @@ def run_sft(
     gradient_accumulation_steps: int = 8,
     learning_rate: float = 2e-4,
     warmup_ratio: float = 0.03,
-    save_steps: int = 500,
-    eval_steps: int = 500,
-    logging_steps: int = 20,
+    save_steps: int = 200,
+    eval_steps: int = 200,
+    max_eval_samples: int = 1000,
+    logging_steps: int = 10,
     report_to: str = "wandb",
     run_name: str = "chemqwen-sft",
     resume_from_checkpoint: str | None = None,
@@ -174,6 +175,9 @@ def run_sft(
             for up, smi in zip(batch["user_prompt"], batch["target_smiles"], strict=True)
         ]
         return {"text": texts}
+
+    if max_eval_samples > 0 and len(val_ds) > max_eval_samples:
+        val_ds = val_ds.select(range(max_eval_samples))
 
     train_ds = train_ds.map(
         _format_batch,
@@ -278,9 +282,10 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--save-steps", type=int, default=500)
-    parser.add_argument("--eval-steps", type=int, default=500)
-    parser.add_argument("--logging-steps", type=int, default=20)
+    parser.add_argument("--save-steps", type=int, default=200)
+    parser.add_argument("--eval-steps", type=int, default=200)
+    parser.add_argument("--max-eval-samples", type=int, default=1000)
+    parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--report-to", type=str, default="wandb")
     parser.add_argument("--run-name", type=str, default="chemqwen-sft")
     parser.add_argument("--resume", type=str, default=None, help="Checkpoint path or 'auto'")
@@ -304,6 +309,7 @@ def main() -> None:
         learning_rate=args.lr,
         save_steps=args.save_steps,
         eval_steps=args.eval_steps,
+        max_eval_samples=args.max_eval_samples,
         logging_steps=args.logging_steps,
         report_to=args.report_to,
         run_name=args.run_name,
