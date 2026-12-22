@@ -10,11 +10,11 @@ build/
 .ruff_cache/
 
 # Raw & processed datasets (never commit large binary/parquet files)
-raw/
-data/
-outputs/
-checkpoints/
-logs/
+/raw/
+/data/
+/outputs/
+/checkpoints/
+/logs/
 wandb/
 swanlog/
 *.parquet

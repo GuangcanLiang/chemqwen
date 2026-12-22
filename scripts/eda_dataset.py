@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Phase 0 EDA script for multimodal_spectroscopic_dataset.
 
-Inspects Parquet schema, modality missingness, peak/array shapes, IR value ranges,
-MS/MS structures, RDKit canonicalization & stereochemistry rates, and formula consistency.
+Streams Parquet files with column pruning (skipping huge dense 1D/2D NMR raw arrays)
+to inspect exact peak structures, IR grid stats, MS/MS coverage, RDKit canonicalization,
+stereochemistry rates, and formula consistency with low memory usage.
 """
 
 from __future__ import annotations
@@ -20,6 +21,12 @@ from rdkit.Chem import rdMolDescriptors
 
 RDLogger.DisableLog("rdApp.*")
 
+HEAVY_RAW_ARRAY_COLS = {
+    "hsqc_nmr_spectrum",
+    "h_nmr_spectra",
+    "c_nmr_spectra",
+}
+
 
 def is_empty_value(val: Any) -> bool:
     if val is None:
@@ -28,27 +35,17 @@ def is_empty_value(val: Any) -> bool:
         return len(val) == 0
     if isinstance(val, np.ndarray):
         return val.size == 0
-    try:
-        if np.isnan(val):
-            return True
-    except (TypeError, ValueError):
-        pass
     return False
 
 
-def summarize_sample_value(val: Any, max_len: int = 240) -> str:
-    if isinstance(val, np.ndarray):
-        arr = val
-        if arr.dtype == object:
-            preview = [
-                x.tolist() if isinstance(x, np.ndarray) else x for x in arr[:2]
-            ]
-            s = f"ndarray(obj, shape={arr.shape}, first2={preview})"
-        else:
-            s = (
-                f"ndarray({arr.dtype}, shape={arr.shape}, "
-                f"min={float(np.nanmin(arr)):.4g}, max={float(np.nanmax(arr)):.4g})"
-            )
+def summarize_sample_value(val: Any, max_len: int = 260) -> str:
+    if isinstance(val, list) and len(val) > 5 and isinstance(val[0], (int, float)):
+        arr = np.asarray(val, dtype=np.float32)
+        s = (
+            f"list[float](len={len(val)}, "
+            f"min={float(np.nanmin(arr)):.4g}, max={float(np.nanmax(arr)):.4g}, "
+            f"first5={[round(float(x), 4) for x in val[:5]]})"
+        )
     else:
         s = repr(val)
     return s if len(s) <= max_len else s[:max_len] + "..."
@@ -62,15 +59,12 @@ def run_eda(raw_dir: Path, sample_chunks: int, output_path: Path) -> dict[str, A
     total_rows_all = sum(pq.ParquetFile(f).metadata.num_rows for f in files)
     first_pf = pq.ParquetFile(files[0])
     schema_cols = first_pf.schema_arrow.names
+    read_cols = [c for c in schema_cols if c not in HEAVY_RAW_ARRAY_COLS]
+    modality_cols = [c for c in read_cols if c not in ("smiles", "molecular_formula")]
 
     chosen_files = files[:sample_chunks] if sample_chunks > 0 else files
 
-    modality_cols = [
-        c
-        for c in schema_cols
-        if c not in ("smiles", "molecular_formula")
-    ]
-    missing_counts = Counter()
+    missing_counts: Counter[str] = Counter()
     total_sampled = 0
     invalid_smiles = 0
     has_stereo_marker = 0
@@ -89,61 +83,61 @@ def run_eda(raw_dir: Path, sample_chunks: int, output_path: Path) -> dict[str, A
     peak_key_samples: dict[str, list[str]] = {}
 
     for idx, fpath in enumerate(chosen_files):
-        df = pq.read_table(fpath).to_pandas()
-        if idx == 0 and len(df) > 0:
-            row0 = df.iloc[0]
-            for col in schema_cols:
-                sample_row_summary[col] = summarize_sample_value(row0[col])
-            for peak_col in ("h_nmr_peaks", "c_nmr_peaks", "hsqc_nmr_peaks"):
-                if peak_col in df.columns:
-                    for v in df[peak_col]:
-                        if not is_empty_value(v):
-                            first_el = v[0]
-                            if isinstance(first_el, dict):
-                                peak_key_samples[peak_col] = sorted(first_el.keys())
-                                break
+        pf = pq.ParquetFile(fpath)
+        for batch in pf.iter_batches(batch_size=512, columns=read_cols):
+            rows = batch.to_pylist()
+            if idx == 0 and not sample_row_summary and rows:
+                row0 = rows[0]
+                for col in read_cols:
+                    sample_row_summary[col] = summarize_sample_value(row0[col])
 
-        for _, row in df.iterrows():
-            total_sampled += 1
-            smi = row.get("smiles")
-            if not isinstance(smi, str) or not smi:
-                invalid_smiles += 1
-            else:
-                if any(ch in smi for ch in ("@", "/", "\\")):
-                    has_stereo_marker += 1
-                mol = Chem.MolFromSmiles(smi)
-                if mol is None:
+            for row in rows:
+                total_sampled += 1
+                smi = row.get("smiles")
+                if not isinstance(smi, str) or not smi:
                     invalid_smiles += 1
                 else:
-                    canon = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=False)
-                    canon_smiles_set.add(canon)
-                    heavy_atoms.append(mol.GetNumHeavyAtoms())
-                    smiles_lengths.append(len(canon))
-                    calc_mf = rdMolDescriptors.CalcMolFormula(mol)
-                    raw_mf = row.get("molecular_formula")
-                    if raw_mf and raw_mf != calc_mf:
-                        formula_mismatch += 1
+                    if any(ch in smi for ch in ("@", "/", "\\")):
+                        has_stereo_marker += 1
+                    mol = Chem.MolFromSmiles(smi)
+                    if mol is None:
+                        invalid_smiles += 1
+                    else:
+                        canon = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=False)
+                        canon_smiles_set.add(canon)
+                        heavy_atoms.append(mol.GetNumHeavyAtoms())
+                        smiles_lengths.append(len(canon))
+                        calc_mf = rdMolDescriptors.CalcMolFormula(mol)
+                        raw_mf = row.get("molecular_formula")
+                        if raw_mf and raw_mf != calc_mf:
+                            formula_mismatch += 1
 
-            for col in modality_cols:
-                val = row.get(col)
-                if is_empty_value(val):
-                    missing_counts[col] += 1
-                    continue
-                if col == "ir_spectra":
-                    arr = np.asarray(val, dtype=np.float32)
-                    ir_lengths[int(arr.size)] += 1
-                    ir_min = min(ir_min, float(np.nanmin(arr)))
-                    ir_max = max(ir_max, float(np.nanmax(arr)))
-                elif col == "h_nmr_peaks":
-                    h_peak_counts.append(len(val))
-                elif col == "c_nmr_peaks":
-                    c_peak_counts.append(len(val))
-                elif col == "hsqc_nmr_peaks":
-                    hsqc_peak_counts.append(len(val))
-                elif col == "msms_cfmid_positive_20ev":
-                    ms_pos_counts.append(len(val))
-                elif col == "msms_cfmid_negative_20ev":
-                    ms_neg_counts.append(len(val))
+                for col in modality_cols:
+                    val = row.get(col)
+                    if is_empty_value(val):
+                        missing_counts[col] += 1
+                        continue
+                    if (
+                        col in ("h_nmr_peaks", "c_nmr_peaks", "hsqc_nmr_peaks")
+                        and col not in peak_key_samples
+                        and isinstance(val[0], dict)
+                    ):
+                        peak_key_samples[col] = sorted(val[0].keys())
+                    if col == "ir_spectra":
+                        arr = np.asarray(val, dtype=np.float32)
+                        ir_lengths[int(arr.size)] += 1
+                        ir_min = min(ir_min, float(np.nanmin(arr)))
+                        ir_max = max(ir_max, float(np.nanmax(arr)))
+                    elif col == "h_nmr_peaks":
+                        h_peak_counts.append(len(val))
+                    elif col == "c_nmr_peaks":
+                        c_peak_counts.append(len(val))
+                    elif col == "hsqc_nmr_peaks":
+                        hsqc_peak_counts.append(len(val))
+                    elif col == "msms_cfmid_positive_20ev":
+                        ms_pos_counts.append(len(val))
+                    elif col == "msms_cfmid_negative_20ev":
+                        ms_neg_counts.append(len(val))
 
     def quantiles(vals: list[int]) -> dict[str, float]:
         if not vals:
@@ -155,7 +149,7 @@ def run_eda(raw_dir: Path, sample_chunks: int, output_path: Path) -> dict[str, A
             "p90": float(np.percentile(a, 90)),
             "p99": float(np.percentile(a, 99)),
             "max": float(np.max(a)),
-            "mean": float(np.mean(a)),
+            "mean": round(float(np.mean(a)), 2),
         }
 
     report = {
@@ -164,7 +158,8 @@ def run_eda(raw_dir: Path, sample_chunks: int, output_path: Path) -> dict[str, A
         "total_rows_all_files": total_rows_all,
         "sampled_files": len(chosen_files),
         "sampled_rows": total_sampled,
-        "columns": schema_cols,
+        "all_columns": schema_cols,
+        "pruned_heavy_columns": sorted(HEAVY_RAW_ARRAY_COLS),
         "invalid_smiles_count": invalid_smiles,
         "unique_canonical_nonisomeric_in_sample": len(canon_smiles_set),
         "duplicate_rate_in_sample": round(
