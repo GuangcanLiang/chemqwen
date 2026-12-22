@@ -1,0 +1,43 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Raw & processed datasets (never commit large binary/parquet files)
+raw/
+data/
+outputs/
+checkpoints/
+logs/
+wandb/
+swanlog/
+*.parquet
+*.arrow
+*.feather
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+
+# Secrets & environment variables
+.env
+.env.*
+*.pem
+*.key
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
