@@ -1,0 +1,260 @@
+"""Stage 1: Non-thinking BF16 LoRA SFT for Qwen3.5-4B via Unsloth + TRL."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any
+
+from chemqwen.data.prompt_builder import build_messages
+
+
+def _assert_vision_frozen_and_log_params(model: Any) -> None:
+    """Verify zero vision encoder parameters are trainable and log LoRA breakdown."""
+    total_params = 0
+    trainable_params = 0
+    vision_trainable: list[str] = []
+    sample_trainable_modules: set[str] = set()
+
+    for name, param in model.named_parameters():
+        total_params += param.numel()
+        if param.requires_grad:
+            trainable_params += param.numel()
+            if any(k in name.lower() for k in ("visual", "vision", "patch_embed", "merger")):
+                vision_trainable.append(name)
+            parts = name.split(".")
+            if len(parts) >= 2:
+                sample_trainable_modules.add(parts[-2])
+
+    pct = 100.0 * trainable_params / max(1, total_params)
+    print(f"[Params] Trainable: {trainable_params:,} / {total_params:,} ({pct:.3f}%)")
+    print(f"[LoRA target leaf modules]: {sorted(sample_trainable_modules)}")
+    if vision_trainable:
+        raise RuntimeError(
+            f"Expected vision layers to stay frozen, but found trainable vision params: "
+            f"{vision_trainable[:5]}"
+        )
+    print("[Check] Verified: 0 vision encoder parameters are trainable.")
+
+
+def _apply_chat_template_non_thinking(
+    tokenizer: Any,
+    user_prompt: str,
+    target_smiles: str,
+) -> str:
+    msgs = build_messages(user_prompt, target_smiles=target_smiles)
+    try:
+        return tokenizer.apply_chat_template(
+            msgs,
+            tokenize=False,
+            add_generation_prompt=False,
+            enable_thinking=False,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(
+            msgs,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+
+
+def run_sft(
+    *,
+    dataset_repo_or_dir: str,
+    train_file: str = "data/train_50k.parquet",
+    val_file: str = "data/val.parquet",
+    model_name: str = "unsloth/Qwen3.5-4B",
+    output_dir: str = "./checkpoints/sft_qwen35_4b",
+    max_seq_length: int = 2048,
+    lora_r: int = 32,
+    lora_alpha: int = 64,
+    num_train_epochs: float = 2.0,
+    max_steps: int = -1,
+    per_device_train_batch_size: int = 8,
+    gradient_accumulation_steps: int = 8,
+    learning_rate: float = 2e-4,
+    warmup_ratio: float = 0.03,
+    save_steps: int = 500,
+    eval_steps: int = 500,
+    logging_steps: int = 20,
+    report_to: str = "wandb",
+    run_name: str = "chemqwen-sft",
+    resume_from_checkpoint: str | None = None,
+    push_to_hub_repo: str | None = None,
+    seed: int = 42,
+) -> None:
+    import torch
+    from datasets import load_dataset
+    from trl import SFTConfig, SFTTrainer
+    from unsloth import FastLanguageModel
+    from unsloth.chat_templates import train_on_responses_only
+
+    print(f"[SFT] Loading {model_name} in BF16 (load_in_4bit=False)...")
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=model_name,
+        max_seq_length=max_seq_length,
+        dtype=torch.bfloat16,
+        load_in_4bit=False,
+    )
+
+    # Exclude visual/merger modules explicitly if present in multimodal Qwen3.5 weights
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=0,
+        bias="none",
+        target_modules="all-linear",
+        exclude_modules=["*visual*", "*vision*", "*merger*"],
+        use_gradient_checkpointing="unsloth",
+        random_state=seed,
+    )
+    _assert_vision_frozen_and_log_params(model)
+
+    data_path = Path(dataset_repo_or_dir)
+    if data_path.exists():
+        data_files = {
+            "train": str(data_path / Path(train_file).name),
+            "validation": str(data_path / Path(val_file).name),
+        }
+        ds = load_dataset("parquet", data_files=data_files)
+    else:
+        ds = load_dataset(
+            dataset_repo_or_dir,
+            data_files={"train": train_file, "validation": val_file},
+        )
+
+    def _format_batch(batch: dict[str, list[Any]]) -> dict[str, list[str]]:
+        texts = [
+            _apply_chat_template_non_thinking(tokenizer, up, smi)
+            for up, smi in zip(batch["user_prompt"], batch["target_smiles"], strict=True)
+        ]
+        return {"text": texts}
+
+    ds = ds.map(_format_batch, batched=True, num_proc=4, desc="Applying Qwen3.5 chat template")
+
+    print("[Sample 0 formatted text preview]:\n" + ds["train"][0]["text"][:600] + "\n...")
+
+    sft_args = SFTConfig(
+        output_dir=output_dir,
+        dataset_text_field="text",
+        max_length=max_seq_length,
+        packing=False,
+        num_train_epochs=num_train_epochs,
+        max_steps=max_steps,
+        per_device_train_batch_size=per_device_train_batch_size,
+        per_device_eval_batch_size=per_device_train_batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        learning_rate=learning_rate,
+        lr_scheduler_type="cosine",
+        warmup_ratio=warmup_ratio,
+        optim="adamw_8bit",
+        bf16=True,
+        fp16=False,
+        logging_steps=logging_steps,
+        eval_strategy="steps" if eval_steps > 0 else "no",
+        eval_steps=eval_steps if eval_steps > 0 else None,
+        save_strategy="steps",
+        save_steps=save_steps,
+        save_total_limit=3,
+        load_best_model_at_end=False,
+        report_to=report_to,
+        run_name=run_name,
+        seed=seed,
+    )
+
+    trainer = SFTTrainer(
+        model=model,
+        processing_class=tokenizer,
+        train_dataset=ds["train"],
+        eval_dataset=ds["validation"],
+        args=sft_args,
+    )
+
+    # Mask prompt tokens so loss is computed ONLY on assistant SMILES + EOS tokens
+    trainer = train_on_responses_only(
+        trainer,
+        instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n",
+    )
+
+    # Sanity check: print unmasked target tokens for sample 0
+    sample_labels = trainer.train_dataset[0]["labels"]
+    unmasked_ids = [tok_id for tok_id in sample_labels if tok_id != -100]
+    print(
+        f"[Loss Mask Check] Unmasked target tokens ({len(unmasked_ids)}): "
+        f"{tokenizer.decode(unmasked_ids)!r}"
+    )
+
+    resume_arg: bool | str | None = resume_from_checkpoint
+    if resume_from_checkpoint == "auto":
+        ckpt_dirs = sorted(Path(output_dir).glob("checkpoint-*"))
+        resume_arg = str(ckpt_dirs[-1]) if ckpt_dirs else None
+        print(f"[Resume] Auto-detected checkpoint: {resume_arg}")
+
+    trainer.train(resume_from_checkpoint=resume_arg)
+
+    final_dir = Path(output_dir) / "final_lora"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(final_dir))
+    tokenizer.save_pretrained(str(final_dir))
+    print(f"[SFT] Saved final LoRA adapter to {final_dir}")
+
+    if push_to_hub_repo:
+        print(f"[HF Hub] Pushing final LoRA adapter to private repo '{push_to_hub_repo}'...")
+        model.push_to_hub(push_to_hub_repo, private=True)
+        tokenizer.push_to_hub(push_to_hub_repo, private=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 1 BF16 LoRA SFT for Qwen3.5-4B")
+    parser.add_argument("--dataset", type=str, required=True, help="HF dataset repo or local dir")
+    parser.add_argument("--train-file", type=str, default="data/train_50k.parquet")
+    parser.add_argument("--val-file", type=str, default="data/val.parquet")
+    parser.add_argument("--model-name", type=str, default="unsloth/Qwen3.5-4B")
+    parser.add_argument("--output-dir", type=str, default="./checkpoints/sft_qwen35_4b")
+    parser.add_argument("--max-seq-length", type=int, default=2048)
+    parser.add_argument("--lora-r", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--max-steps", type=int, default=-1)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--save-steps", type=int, default=500)
+    parser.add_argument("--eval-steps", type=int, default=500)
+    parser.add_argument("--logging-steps", type=int, default=20)
+    parser.add_argument("--report-to", type=str, default="wandb")
+    parser.add_argument("--run-name", type=str, default="chemqwen-sft")
+    parser.add_argument("--resume", type=str, default=None, help="Checkpoint path or 'auto'")
+    parser.add_argument("--push-to-hub", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    run_sft(
+        dataset_repo_or_dir=args.dataset,
+        train_file=args.train_file,
+        val_file=args.val_file,
+        model_name=args.model_name,
+        output_dir=args.output_dir,
+        max_seq_length=args.max_seq_length,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        num_train_epochs=args.epochs,
+        max_steps=args.max_steps,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        save_steps=args.save_steps,
+        eval_steps=args.eval_steps,
+        logging_steps=args.logging_steps,
+        report_to=args.report_to,
+        run_name=args.run_name,
+        resume_from_checkpoint=args.resume,
+        push_to_hub_repo=args.push_to_hub,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()
