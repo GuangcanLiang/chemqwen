@@ -88,27 +88,78 @@ def _apply_chat_template_non_thinking(
         )
 
 
+def find_latest_checkpoint(output_dir: str | Path) -> str | None:
+    """Return the numerically latest checkpoint-* directory under output_dir."""
+    ckpt_dirs = [p for p in Path(output_dir).glob("checkpoint-*") if p.is_dir()]
+    if not ckpt_dirs:
+        return None
+
+    def _step_num(p: Path) -> int:
+        suffix = p.name.rsplit("-", 1)[-1]
+        return int(suffix) if suffix.isdigit() else -1
+
+    ckpt_dirs.sort(key=_step_num)
+    return str(ckpt_dirs[-1])
+
+
+def filter_and_slice_train_dataset(
+    train_ds: Any,
+    *,
+    excluded_inchikeys: set[str] | None = None,
+    seed: int = 42,
+    train_offset: int = 0,
+    max_train_samples: int | None = None,
+) -> Any:
+    """Deterministically exclude seen molecules, shuffle, and take [offset : offset + max]."""
+    ds = train_ds
+    if excluded_inchikeys:
+        before = len(ds)
+        ds = ds.filter(
+            lambda batch: [ik not in excluded_inchikeys for ik in batch["inchikey_14"]],
+            batched=True,
+            num_proc=4,
+            desc="Excluding previously seen molecules",
+        )
+        print(f"[Data] Excluded {before - len(ds):,} seen molecules -> {len(ds):,} unseen remaining.")
+
+    if max_train_samples is not None and max_train_samples > 0:
+        ds = ds.shuffle(seed=seed)
+        start = max(0, train_offset)
+        end = min(len(ds), start + max_train_samples)
+        if start >= len(ds):
+            raise ValueError(f"train_offset ({start}) >= available unseen samples ({len(ds)})")
+        ds = ds.select(range(start, end))
+        print(
+            f"[Data] Selected {len(ds):,} unseen molecules "
+            f"(slice [{start:,}:{end:,}], seed={seed})."
+        )
+    return ds
+
+
 def run_sft(
     *,
     dataset_repo_or_dir: str,
     train_file: str = "data/train_50k.parquet",
     val_file: str = "data/val.parquet",
+    exclude_files: list[str] | None = None,
+    max_train_samples: int | None = None,
+    train_offset: int = 0,
     model_name: str = "unsloth/Qwen3.5-4B",
     output_dir: str = "./checkpoints/sft_qwen35_4b",
-    max_seq_length: int = 2048,
+    max_seq_length: int = 1024,
     lora_r: int = 32,
     lora_alpha: int = 64,
-    num_train_epochs: float = 2.0,
+    num_train_epochs: float = 1.0,
     max_steps: int = -1,
-    per_device_train_batch_size: int = 8,
-    gradient_accumulation_steps: int = 8,
+    per_device_train_batch_size: int = 4,
+    gradient_accumulation_steps: int = 16,
     learning_rate: float = 2e-4,
     warmup_ratio: float = 0.03,
     save_steps: int = 200,
     eval_steps: int = 200,
     max_eval_samples: int = 1000,
     logging_steps: int = 10,
-    report_to: str = "wandb",
+    report_to: str = "swanlab",
     run_name: str = "chemqwen-sft",
     resume_from_checkpoint: str | None = None,
     push_to_hub_repo: str | None = None,
@@ -132,42 +183,70 @@ def run_sft(
 
     import inspect
 
-    target_modules = _detect_language_linear_targets(model)
-    print(f"[LoRA] Auto-detected language-only target_modules: {target_modules}")
+    if getattr(model, "peft_config", None):
+        print(
+            f"[LoRA] Detected existing LoRA adapter in '{model_name}'; "
+            "continuing training in-place (Warm-Start)."
+        )
+        ft_sig = inspect.signature(FastLanguageModel.for_training)
+        if "use_gradient_checkpointing" in ft_sig.parameters:
+            FastLanguageModel.for_training(model, use_gradient_checkpointing=True)
+        else:
+            FastLanguageModel.for_training(model)
+            if hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable()
+        for name, param in model.named_parameters():
+            if "lora_" in name.lower():
+                param.requires_grad = True
+    else:
+        target_modules = _detect_language_linear_targets(model)
+        print(f"[LoRA] Auto-detected language-only target_modules: {target_modules}")
 
-    peft_kwargs: dict[str, Any] = {
-        "r": lora_r,
-        "lora_alpha": lora_alpha,
-        "lora_dropout": 0,
-        "bias": "none",
-        "target_modules": target_modules,
-        "use_gradient_checkpointing": "unsloth",
-        "random_state": seed,
-    }
-    sig = inspect.signature(FastLanguageModel.get_peft_model)
-    if "finetune_vision_layers" in sig.parameters:
-        peft_kwargs["finetune_vision_layers"] = False
-        peft_kwargs["finetune_language_layers"] = True
+        peft_kwargs: dict[str, Any] = {
+            "r": lora_r,
+            "lora_alpha": lora_alpha,
+            "lora_dropout": 0,
+            "bias": "none",
+            "target_modules": target_modules,
+            "use_gradient_checkpointing": "unsloth",
+            "random_state": seed,
+        }
+        sig = inspect.signature(FastLanguageModel.get_peft_model)
+        if "finetune_vision_layers" in sig.parameters:
+            peft_kwargs["finetune_vision_layers"] = False
+            peft_kwargs["finetune_language_layers"] = True
 
-    model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
+        model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
     _assert_vision_frozen_and_log_params(model)
 
     data_path = Path(dataset_repo_or_dir)
-    if data_path.exists():
-        train_ds = load_dataset(
-            "parquet", data_files={"train": str(data_path / Path(train_file).name)}
-        )["train"]
-        val_ds = load_dataset(
-            "parquet", data_files={"validation": str(data_path / Path(val_file).name)}
-        )["validation"]
-    else:
-        # Load train and val separately because val/test retain extra modality columns for ablation
-        train_ds = load_dataset(
-            dataset_repo_or_dir, data_files={"train": train_file}, split="train"
+
+    def _load_split(split_file: str, split_name: str) -> Any:
+        if data_path.exists():
+            return load_dataset(
+                "parquet", data_files={split_name: str(data_path / Path(split_file).name)}
+            )[split_name]
+        return load_dataset(
+            dataset_repo_or_dir, data_files={split_name: split_file}, split=split_name
         )
-        val_ds = load_dataset(
-            dataset_repo_or_dir, data_files={"validation": val_file}, split="validation"
-        )
+
+    # Load train and val separately because val/test retain extra modality columns for ablation
+    train_ds = _load_split(train_file, "train")
+    val_ds = _load_split(val_file, "validation")
+
+    excluded_ik14: set[str] = set()
+    for ex_file in exclude_files or []:
+        ex_ds = _load_split(ex_file, "exclude")
+        excluded_ik14.update(ex_ds["inchikey_14"])
+        print(f"[Data] Loaded {len(ex_ds):,} excluded keys from {ex_file}")
+
+    train_ds = filter_and_slice_train_dataset(
+        train_ds,
+        excluded_inchikeys=excluded_ik14 or None,
+        seed=seed,
+        train_offset=train_offset,
+        max_train_samples=max_train_samples,
+    )
 
     def _format_batch(batch: dict[str, list[Any]]) -> dict[str, list[str]]:
         texts = [
@@ -240,17 +319,17 @@ def run_sft(
     )
 
     # Sanity check: print unmasked target tokens for sample 0
+    text_tok = getattr(tokenizer, "tokenizer", tokenizer)
     sample_labels = trainer.train_dataset[0]["labels"]
     unmasked_ids = [tok_id for tok_id in sample_labels if tok_id != -100]
     print(
         f"[Loss Mask Check] Unmasked target tokens ({len(unmasked_ids)}): "
-        f"{tokenizer.decode(unmasked_ids)!r}"
+        f"{text_tok.decode(unmasked_ids)!r}"
     )
 
     resume_arg: bool | str | None = resume_from_checkpoint
     if resume_from_checkpoint == "auto":
-        ckpt_dirs = sorted(Path(output_dir).glob("checkpoint-*"))
-        resume_arg = str(ckpt_dirs[-1]) if ckpt_dirs else None
+        resume_arg = find_latest_checkpoint(output_dir)
         print(f"[Resume] Auto-detected checkpoint: {resume_arg}")
 
     swanlab_active = False
@@ -292,21 +371,29 @@ def main() -> None:
     parser.add_argument("--dataset", type=str, required=True, help="HF dataset repo or local dir")
     parser.add_argument("--train-file", type=str, default="data/train_50k.parquet")
     parser.add_argument("--val-file", type=str, default="data/val.parquet")
+    parser.add_argument(
+        "--exclude-files",
+        nargs="*",
+        default=None,
+        help="Optional parquet files whose inchikey_14 should be excluded (for incremental SFT)",
+    )
+    parser.add_argument("--max-train-samples", type=int, default=None)
+    parser.add_argument("--train-offset", type=int, default=0)
     parser.add_argument("--model-name", type=str, default="unsloth/Qwen3.5-4B")
     parser.add_argument("--output-dir", type=str, default="./checkpoints/sft_qwen35_4b")
-    parser.add_argument("--max-seq-length", type=int, default=2048)
+    parser.add_argument("--max-seq-length", type=int, default=1024)
     parser.add_argument("--lora-r", type=int, default=32)
     parser.add_argument("--lora-alpha", type=int, default=64)
-    parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--max-steps", type=int, default=-1)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--save-steps", type=int, default=200)
     parser.add_argument("--eval-steps", type=int, default=200)
     parser.add_argument("--max-eval-samples", type=int, default=1000)
     parser.add_argument("--logging-steps", type=int, default=10)
-    parser.add_argument("--report-to", type=str, default="wandb")
+    parser.add_argument("--report-to", type=str, default="swanlab")
     parser.add_argument("--run-name", type=str, default="chemqwen-sft")
     parser.add_argument("--resume", type=str, default=None, help="Checkpoint path or 'auto'")
     parser.add_argument("--push-to-hub", type=str, default=None)
@@ -317,6 +404,9 @@ def main() -> None:
         dataset_repo_or_dir=args.dataset,
         train_file=args.train_file,
         val_file=args.val_file,
+        exclude_files=args.exclude_files,
+        max_train_samples=args.max_train_samples,
+        train_offset=args.train_offset,
         model_name=args.model_name,
         output_dir=args.output_dir,
         max_seq_length=args.max_seq_length,

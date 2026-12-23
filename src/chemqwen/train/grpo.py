@@ -8,6 +8,7 @@ from typing import Any
 
 from chemqwen.data.prompt_builder import build_messages
 from chemqwen.train.rewards import chemistry_grpo_reward_func
+from chemqwen.train.sft import find_latest_checkpoint
 
 
 def run_grpo(
@@ -116,8 +117,7 @@ def run_grpo(
 
     resume_arg: bool | str | None = resume_from_checkpoint
     if resume_from_checkpoint == "auto":
-        ckpt_dirs = sorted(Path(output_dir).glob("checkpoint-*"))
-        resume_arg = str(ckpt_dirs[-1]) if ckpt_dirs else None
+        resume_arg = find_latest_checkpoint(output_dir)
         print(f"[Resume] Auto-detected checkpoint: {resume_arg}")
 
     swanlab_active = False
