@@ -190,11 +190,9 @@ def run_sft(
         )
         ft_sig = inspect.signature(FastLanguageModel.for_training)
         if "use_gradient_checkpointing" in ft_sig.parameters:
-            FastLanguageModel.for_training(model, use_gradient_checkpointing=True)
+            FastLanguageModel.for_training(model, use_gradient_checkpointing="unsloth")
         else:
             FastLanguageModel.for_training(model)
-            if hasattr(model, "gradient_checkpointing_enable"):
-                model.gradient_checkpointing_enable()
         for name, param in model.named_parameters():
             if "lora_" in name.lower():
                 param.requires_grad = True
@@ -334,16 +332,16 @@ def run_sft(
 
     swanlab_active = False
     if report_to == "swanlab":
-        import os
+        import contextlib
+        import io
 
-        # Disable ANSI OSC-8 hyperlinks that freeze Colab's cell output renderer
-        os.environ.setdefault("NO_COLOR", "1")
-        os.environ.setdefault("TERM", "dumb")
         import swanlab
 
-        run = swanlab.init(project="chemqwen", experiment_name=run_name)
-        if getattr(run, "public", None) is not None and getattr(run.public, "cloud", None) is not None:
-            print(f"[SwanLab] Experiment URL: {run.public.cloud.experiment_url}", flush=True)
+        # Suppress SwanLab's Rich OSC-8 hyperlink banner that freezes Colab's cell renderer
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            run = swanlab.init(project="chemqwen", experiment_name=run_name)
+        url = getattr(getattr(getattr(run, "public", None), "cloud", None), "experiment_url", None)
+        print(f"[SwanLab] Active run '{run_name}' -> {url or 'initialized'}", flush=True)
         swanlab_active = True
 
     try:
