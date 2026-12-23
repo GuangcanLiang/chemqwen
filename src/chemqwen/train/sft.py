@@ -146,7 +146,7 @@ def run_sft(
     train_offset: int = 0,
     model_name: str = "unsloth/Qwen3.5-4B",
     output_dir: str = "./checkpoints/sft_qwen35_4b",
-    max_seq_length: int = 1024,
+    max_seq_length: int = 2048,
     lora_r: int = 32,
     lora_alpha: int = 64,
     num_train_epochs: float = 1.0,
@@ -381,7 +381,7 @@ def main() -> None:
     parser.add_argument("--train-offset", type=int, default=0)
     parser.add_argument("--model-name", type=str, default="unsloth/Qwen3.5-4B")
     parser.add_argument("--output-dir", type=str, default="./checkpoints/sft_qwen35_4b")
-    parser.add_argument("--max-seq-length", type=int, default=1024)
+    parser.add_argument("--max-seq-length", type=int, default=2048)
     parser.add_argument("--lora-r", type=int, default=32)
     parser.add_argument("--lora-alpha", type=int, default=64)
     parser.add_argument("--epochs", type=float, default=1.0)
