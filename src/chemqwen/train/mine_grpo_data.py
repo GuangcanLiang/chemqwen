@@ -41,9 +41,10 @@ def mine_grpo_dataset(
         load_in_4bit=False,
     )
     FastLanguageModel.for_inference(model)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    text_tok = getattr(tokenizer, "tokenizer", tokenizer)
+    text_tok.padding_side = "left"
+    if text_tok.pad_token_id is None:
+        text_tok.pad_token = text_tok.eos_token
 
     data_path = Path(dataset_repo_or_dir)
     if data_path.exists():
@@ -72,8 +73,12 @@ def mine_grpo_dataset(
                 )
             prompts.append(txt)
 
-        inputs = tokenizer(
-            prompts, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_length - max_new_tokens
+        inputs = text_tok(
+            text=prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=max_seq_length - max_new_tokens,
         ).to(model.device)
         prompt_len = inputs["input_ids"].shape[1]
 
@@ -85,11 +90,11 @@ def mine_grpo_dataset(
                 top_p=0.95,
                 num_return_sequences=num_samples_per_prompt,
                 max_new_tokens=max_new_tokens,
-                pad_token_id=tokenizer.pad_token_id,
+                pad_token_id=text_tok.pad_token_id,
             )
 
         gen_tokens = outputs[:, prompt_len:]
-        decoded = tokenizer.batch_decode(gen_tokens, skip_special_tokens=True)
+        decoded = text_tok.batch_decode(gen_tokens, skip_special_tokens=True)
 
         n_items = len(prompts)
         for i in range(n_items):

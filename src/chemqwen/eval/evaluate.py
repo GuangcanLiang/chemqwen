@@ -225,9 +225,12 @@ def run_eval_on_gpu(
         load_in_4bit=False,
     )
     FastLanguageModel.for_inference(model)
-    tokenizer.padding_side = "left"
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    # Qwen3.5 returns a multimodal Processor whose positional arg 0 is `images`;
+    # always unwrap the underlying text tokenizer for text-only generation.
+    text_tok = getattr(tokenizer, "tokenizer", tokenizer)
+    text_tok.padding_side = "left"
+    if text_tok.pad_token_id is None:
+        text_tok.pad_token = text_tok.eos_token
 
     all_results: dict[str, dict[str, Any]] = {}
     data_path = Path(dataset_repo_or_dir)
@@ -287,8 +290,8 @@ def run_eval_on_gpu(
             preds_per_item: list[list[str]] = []
             for start in tqdm(range(0, len(prompts), batch_size), desc=f"Eval {run_key}"):
                 batch_prompts = prompts[start : start + batch_size]
-                inputs = tokenizer(
-                    batch_prompts,
+                inputs = text_tok(
+                    text=batch_prompts,
                     return_tensors="pt",
                     padding=True,
                     truncation=True,
@@ -299,7 +302,7 @@ def run_eval_on_gpu(
                 gen_kwargs: dict[str, Any] = {
                     "max_new_tokens": max_new_tokens,
                     "num_return_sequences": num_return_sequences,
-                    "pad_token_id": tokenizer.pad_token_id,
+                    "pad_token_id": text_tok.pad_token_id,
                 }
                 if do_sample:
                     gen_kwargs.update(do_sample=True, temperature=temperature, top_p=0.95)
@@ -309,7 +312,7 @@ def run_eval_on_gpu(
                 with torch.no_grad():
                     out = model.generate(**inputs, **gen_kwargs)
 
-                decoded = tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
+                decoded = text_tok.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
                 for i in range(len(batch_prompts)):
                     preds_per_item.append(
                         decoded[i * num_return_sequences : (i + 1) * num_return_sequences]
@@ -323,6 +326,29 @@ def run_eval_on_gpu(
                 filter_by_formula=inc_formula,
             )
             all_results[run_key] = metrics
+
+            # Save first 30 examples for qualitative error analysis
+            output_dir.mkdir(parents=True, exist_ok=True)
+            samples = []
+            for idx in range(min(30, len(targets))):
+                reranked = rerank_candidates(
+                    preds_per_item[idx], expected_formula=formulas[idx] if inc_formula else None
+                )
+                top1 = reranked[0] if reranked else ""
+                samples.append(
+                    {
+                        "target_smiles": targets[idx],
+                        "formula": formulas[idx],
+                        "heavy_atoms": heavy_atoms[idx],
+                        "raw_preds": preds_per_item[idx],
+                        "reranked_top1": top1,
+                        "exact_match": top1 == targets[idx],
+                        "tanimoto": round(morgan_tanimoto(top1, targets[idx]), 4) if top1 else 0.0,
+                    }
+                )
+            (output_dir / f"samples_{run_key}.json").write_text(
+                json.dumps(samples, indent=2, ensure_ascii=False)
+            )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "eval_metrics.json").write_text(json.dumps(all_results, indent=2))
