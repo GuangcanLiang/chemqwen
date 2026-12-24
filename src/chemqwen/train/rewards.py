@@ -142,3 +142,80 @@ def chemistry_grpo_reward_func(
         )
         rewards.append(scored["total_reward"])
     return rewards
+
+
+def _score_batch_components(
+    completions: list[Any],
+    target_smiles: list[str],
+    molecular_formula: list[str] | None = None,
+) -> list[dict[str, float]]:
+    formulas = molecular_formula if molecular_formula is not None else [None] * len(target_smiles)
+    return [
+        score_single_prediction(
+            _unwrap_completion_text(comp),
+            tgt_smi,
+            target_formula=tgt_mf,
+            strict_format_gate=True,
+        )
+        for comp, tgt_smi, tgt_mf in zip(completions, target_smiles, formulas, strict=True)
+    ]
+
+
+def reward_valid_format(
+    completions: list[Any],
+    target_smiles: list[str],
+    molecular_formula: list[str] | None = None,
+    **kwargs: Any,
+) -> list[float]:
+    """Weighted clean-format & RDKit validity component in {0.0, 0.10}."""
+    return [
+        W_VALID_FORMAT if (s["valid"] == 1.0 and s["format_clean"] == 1.0) else 0.0
+        for s in _score_batch_components(completions, target_smiles, molecular_formula)
+    ]
+
+
+def reward_formula_match(
+    completions: list[Any],
+    target_smiles: list[str],
+    molecular_formula: list[str] | None = None,
+    **kwargs: Any,
+) -> list[float]:
+    """Weighted molecular formula exact-match component in {0.0, 0.20}."""
+    return [
+        W_FORMULA_MATCH * s["formula_match"]
+        for s in _score_batch_components(completions, target_smiles, molecular_formula)
+    ]
+
+
+def reward_tanimoto(
+    completions: list[Any],
+    target_smiles: list[str],
+    molecular_formula: list[str] | None = None,
+    **kwargs: Any,
+) -> list[float]:
+    """Weighted Morgan Tanimoto similarity component in [0.0, 0.30]."""
+    return [
+        round(W_TANIMOTO * s["tanimoto"], 6)
+        for s in _score_batch_components(completions, target_smiles, molecular_formula)
+    ]
+
+
+def reward_exact_match(
+    completions: list[Any],
+    target_smiles: list[str],
+    molecular_formula: list[str] | None = None,
+    **kwargs: Any,
+) -> list[float]:
+    """Weighted canonical 2D SMILES / InChIKey-14 exact-match component in {0.0, 0.40}."""
+    return [
+        W_EXACT_MATCH * s["exact_match"]
+        for s in _score_batch_components(completions, target_smiles, molecular_formula)
+    ]
+
+
+DECOMPOSED_GRPO_REWARD_FUNCS = [
+    reward_valid_format,
+    reward_formula_match,
+    reward_tanimoto,
+    reward_exact_match,
+]

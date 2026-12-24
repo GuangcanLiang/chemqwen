@@ -208,7 +208,7 @@ def run_eval_on_gpu(
     temperature: float = 0.7,
     batch_size: int = 8,
     max_examples: int | None = None,
-    max_seq_length: int = 2048,
+    max_seq_length: int = 2560,
     max_new_tokens: int = 128,
 ) -> dict[str, dict[str, Any]]:
     # Unsloth must be imported before torch/trl/transformers for full kernel patching
@@ -379,6 +379,7 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-examples", type=int, default=None)
+    parser.add_argument("--max-seq-length", type=int, default=2560)
     args = parser.parse_args()
 
     run_eval_on_gpu(
@@ -393,6 +394,7 @@ def main() -> None:
         temperature=args.temperature,
         batch_size=args.batch_size,
         max_examples=args.max_examples,
+        max_seq_length=args.max_seq_length,
     )
 
 

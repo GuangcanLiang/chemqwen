@@ -1,6 +1,7 @@
 """Unit tests for Stage 2 GRPO RDKit-verifiable chemistry reward functions."""
 
 from chemqwen.train.rewards import (
+    DECOMPOSED_GRPO_REWARD_FUNCS,
     chemistry_grpo_reward_func,
     extract_predicted_smiles,
     score_single_prediction,
@@ -62,3 +63,35 @@ def test_extract_predicted_smiles_fallback():
     cand, clean = extract_predicted_smiles("```smiles\nCCO\n```")
     assert cand == "CCO"
     assert clean is False
+
+
+def test_decomposed_grpo_reward_funcs_sum_matches_total():
+    target = "CC(=O)Oc1ccccc1C(=O)O"  # Aspirin, C9H8O4
+    formula = "C9H8O4"
+    completions = [
+        "C1(===invalid",  # invalid SMILES -> 0.0
+        f"The answer is {target}",  # chatter -> gated to 0.0
+        "c1ccccc1",  # valid, wrong formula
+        "COC(=O)c1ccccc1C(=O)O",  # valid, right formula (isomer)
+        "O=C(O)c1ccccc1OC(C)=O",  # non-canonical exact match -> 1.0
+        [{"role": "assistant", "content": target}],  # TRL chat-list exact match -> 1.0
+    ]
+    targets = [target] * len(completions)
+    formulas = [formula] * len(completions)
+
+    expected_totals = chemistry_grpo_reward_func(completions, targets, formulas)
+    component_lists = [fn(completions, targets, formulas) for fn in DECOMPOSED_GRPO_REWARD_FUNCS]
+
+    assert len(component_lists) == 4
+    for idx, expected in enumerate(expected_totals):
+        summed = sum(comp[idx] for comp in component_lists)
+        assert abs(summed - expected) < 1e-5, f"Mismatch at {idx}: {summed} != {expected}"
+
+    # Verify individual component behavior
+    valid_fmt, formula_r, tanimoto_r, exact_r = component_lists
+    assert valid_fmt == [0.0, 0.0, 0.10, 0.10, 0.10, 0.10]
+    assert formula_r == [0.0, 0.0, 0.0, 0.20, 0.20, 0.20]
+    assert exact_r == [0.0, 0.0, 0.0, 0.0, 0.40, 0.40]
+    assert tanimoto_r[0] == 0.0 and tanimoto_r[1] == 0.0
+    assert 0.0 < tanimoto_r[2] < tanimoto_r[3] < 0.30
+    assert tanimoto_r[4] == 0.30 and tanimoto_r[5] == 0.30
