@@ -109,8 +109,16 @@ def filter_and_slice_train_dataset(
     seed: int = 42,
     train_offset: int = 0,
     max_train_samples: int | None = None,
+    full_modality_ratio: float | None = None,
 ) -> Any:
-    """Deterministically exclude seen molecules, shuffle, and take [offset : offset + max]."""
+    """Deterministically exclude seen molecules, shuffle, and take [offset : offset + max].
+
+    When full_modality_ratio (in (0, 1]) is provided, slices the unseen tail starting at
+    train_offset (preserving zero overlap with earlier stages that consumed [0:train_offset])
+    and samples max_train_samples with the requested fraction of full 5-spectra + formula rows.
+    """
+    from chemqwen.data.prompt_builder import ALL_MODALITIES
+
     ds = train_ds
     if excluded_inchikeys:
         before = len(ds)
@@ -125,14 +133,52 @@ def filter_and_slice_train_dataset(
     if max_train_samples is not None and max_train_samples > 0:
         ds = ds.shuffle(seed=seed)
         start = max(0, train_offset)
-        end = min(len(ds), start + max_train_samples)
         if start >= len(ds):
             raise ValueError(f"train_offset ({start}) >= available unseen samples ({len(ds)})")
-        ds = ds.select(range(start, end))
-        print(
-            f"[Data] Selected {len(ds):,} unseen molecules "
-            f"(slice [{start:,}:{end:,}], seed={seed})."
-        )
+
+        if full_modality_ratio is not None:
+            if not (0.0 < full_modality_ratio <= 1.0):
+                raise ValueError(
+                    f"full_modality_ratio must be in (0, 1], got {full_modality_ratio}"
+                )
+            pool = ds.select(range(start, len(ds)))
+            full_key = ",".join(ALL_MODALITIES)
+            inc_col = pool["include_formula"]
+            mod_col = pool["active_modalities"]
+            full_idx: list[int] = []
+            partial_idx: list[int] = []
+            for idx, (inc, mods) in enumerate(zip(inc_col, mod_col, strict=True)):
+                if inc and mods == full_key:
+                    full_idx.append(idx)
+                else:
+                    partial_idx.append(idx)
+
+            want_full = min(len(full_idx), round(max_train_samples * full_modality_ratio))
+            want_partial = min(len(partial_idx), max_train_samples - want_full)
+            if want_full + want_partial < max_train_samples:
+                # Top up from whichever bucket still has remaining rows
+                extra_full = min(len(full_idx) - want_full, max_train_samples - want_full - want_partial)
+                want_full += extra_full
+                extra_partial = min(
+                    len(partial_idx) - want_partial, max_train_samples - want_full - want_partial
+                )
+                want_partial += extra_partial
+
+            selected_idx = full_idx[:want_full] + partial_idx[:want_partial]
+            ds = pool.select(selected_idx).shuffle(seed=seed + 7)
+            actual_ratio = want_full / max(1, len(ds))
+            print(
+                f"[Data] Refined unseen slice from [{start:,}:end]: selected {len(ds):,} molecules "
+                f"({want_full:,} full-5+formula [{actual_ratio:.1%}] + "
+                f"{want_partial:,} partial-modality, seed={seed})."
+            )
+        else:
+            end = min(len(ds), start + max_train_samples)
+            ds = ds.select(range(start, end))
+            print(
+                f"[Data] Selected {len(ds):,} unseen molecules "
+                f"(slice [{start:,}:{end:,}], seed={seed})."
+            )
     return ds
 
 
@@ -144,6 +190,7 @@ def run_sft(
     exclude_files: list[str] | None = None,
     max_train_samples: int | None = None,
     train_offset: int = 0,
+    full_modality_ratio: float | None = None,
     model_name: str = "unsloth/Qwen3.5-4B",
     output_dir: str = "./checkpoints/sft_qwen35_4b",
     max_seq_length: int = 2048,
@@ -244,6 +291,7 @@ def run_sft(
         seed=seed,
         train_offset=train_offset,
         max_train_samples=max_train_samples,
+        full_modality_ratio=full_modality_ratio,
     )
 
     def _format_batch(batch: dict[str, list[Any]]) -> dict[str, list[str]]:
@@ -377,6 +425,12 @@ def main() -> None:
     )
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--train-offset", type=int, default=0)
+    parser.add_argument(
+        "--full-modality-ratio",
+        type=float,
+        default=None,
+        help="Optional target ratio in (0, 1] of full 5-spectra+formula rows (e.g. 0.85 for Stage 1C)",
+    )
     parser.add_argument("--model-name", type=str, default="unsloth/Qwen3.5-4B")
     parser.add_argument("--output-dir", type=str, default="./checkpoints/sft_qwen35_4b")
     parser.add_argument("--max-seq-length", type=int, default=2048)
@@ -405,6 +459,7 @@ def main() -> None:
         exclude_files=args.exclude_files,
         max_train_samples=args.max_train_samples,
         train_offset=args.train_offset,
+        full_modality_ratio=args.full_modality_ratio,
         model_name=args.model_name,
         output_dir=args.output_dir,
         max_seq_length=args.max_seq_length,
